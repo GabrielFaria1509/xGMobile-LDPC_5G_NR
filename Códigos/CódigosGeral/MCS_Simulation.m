@@ -1,7 +1,8 @@
-%% 5G NR LDPC Encoding Latency Benchmark under Dynamic MCS Adaptation
+%% 5G NR LDPC Encoding Latency & Cache Footprint Benchmark under Dynamic MCS Adaptation
 % Structured according to the reference Monte Carlo pseudocode:
 %   - Loops: s (Nseeds) -> ch (scenarios) -> a (algorithms) -> f (Nframes) -> j (TBs)
 %   - 4D Tensor: tempo(a, ch, s, f)
+%   - Cache footprint tracking: bytes per cached (BG, Zc) entry and cumulative cache size (in MB)
 %   - Cumulative running average: cumsum(tempo, 4) ./ (1:Nframes)
 %   - Cross-seed aggregation with 95% Student-t Confidence Intervals (CI)
 
@@ -10,9 +11,14 @@ clear; clc; close all;
 % Automatically add all project subfolders to the MATLAB path
 addpath(genpath(pwd));
 
+pasta_ckpt = fullfile(pwd, 'checkpoints');
+if ~exist(pasta_ckpt, 'dir')
+    mkdir(pasta_ckpt);
+end
+
 %% 1. SIMULATION PARAMETERS
-Nframes = 1000;   
-Nseeds  = 20;    
+Nframes = 1;   
+Nseeds  = 2;    
 
 cenarios   = {'Pedestre', 'Veicular'};
 algoritmos = {'Convencional', 'Richardson', 'Proposto'};
@@ -30,6 +36,14 @@ num_ch   = numel(cenarios);
 % 4D Timing Tensor (seconds): tempo(a, ch, s, f)
 tempo = zeros(num_algs, num_ch, Nseeds, Nframes);
 
+% Cache footprint tracking (bytes)
+% cache_entry_bytes_sum(a, ch, s): sum of byte sizes of unique cached entries in that seed
+% cache_entry_bytes_cnt(a, ch, s): number of unique cached entries (misses) in that seed
+% cache_entry_bytes_max(a, ch, s): largest single cached entry (bytes) in that seed
+cache_entry_bytes_sum = zeros(num_algs, num_ch, Nseeds);
+cache_entry_bytes_cnt = zeros(num_algs, num_ch, Nseeds);
+cache_entry_bytes_max = zeros(num_algs, num_ch, Nseeds);
+
 % Auxiliary statistics for the paper summary table
 stats_misses = zeros(num_algs, num_ch, Nseeds);
 stats_hits   = zeros(num_algs, num_ch, Nseeds);
@@ -41,18 +55,55 @@ stats_Zc_sw  = zeros(num_ch, Nseeds);
 % Store Seed 1 trace for panels (a) and (b)
 traco_plot = cell(1, num_ch);
 
-%% 2. MONTE CARLO BENCHMARK EXECUTION
+%% 2. MONTE CARLO BENCHMARK EXECUTION (WITH PER-SEED CHECKPOINTS)
 fprintf('=== Starting Monte Carlo Benchmark (Nframes=%d, Nseeds=%d) ===\n', Nframes, Nseeds);
 
 for s = 1:Nseeds
+    arq_ckpt = fullfile(pasta_ckpt, sprintf('ckpt_s%03d.mat', s));
+    arq_tmp  = fullfile(pasta_ckpt, sprintf('ckpt_s%03d.tmp.mat', s));
+    
+    if exist(arq_ckpt, 'file')
+        fprintf('\n--- Seed s = %d/%d already completed. Loading checkpoint... ---\n', s, Nseeds);
+        dados_s = load(arq_ckpt);
+        
+        tempo(:, :, s, :)                 = dados_s.tempo_s;
+        stats_misses(:, :, s)              = dados_s.stats_misses_s;
+        stats_hits(:, :, s)                = dados_s.stats_hits_s;
+        stats_CBs(:, s)                    = dados_s.stats_CBs_s;
+        stats_MCS_sw(:, s)                 = dados_s.stats_MCS_sw_s;
+        stats_BG_sw(:, s)                  = dados_s.stats_BG_sw_s;
+        stats_Zc_sw(:, s)                  = dados_s.stats_Zc_sw_s;
+        cache_entry_bytes_sum(:, :, s)     = dados_s.cache_entry_bytes_sum_s;
+        cache_entry_bytes_cnt(:, :, s)     = dados_s.cache_entry_bytes_cnt_s;
+        cache_entry_bytes_max(:, :, s)     = dados_s.cache_entry_bytes_max_s;
+        
+        if s == 1 && isfield(dados_s, 'traco_plot_s1')
+            traco_plot = dados_s.traco_plot_s1;
+        end
+        continue;
+    end
+    
     fprintf('\n--- Seed s = %d/%d ---\n', s, Nseeds);
+    
+    tempo_s                 = zeros(num_algs, num_ch, 1, Nframes);
+    stats_misses_s          = zeros(num_algs, num_ch);
+    stats_hits_s            = zeros(num_algs, num_ch);
+    stats_CBs_s             = zeros(num_ch, 1);
+    stats_MCS_sw_s          = zeros(num_ch, 1);
+    stats_BG_sw_s           = zeros(num_ch, 1);
+    stats_Zc_sw_s           = zeros(num_ch, 1);
+    cache_entry_bytes_sum_s = zeros(num_algs, num_ch);
+    cache_entry_bytes_cnt_s = zeros(num_algs, num_ch);
+    cache_entry_bytes_max_s = zeros(num_algs, num_ch);
+    traco_plot_s1           = cell(1, num_ch);
     
     for ch = 1:num_ch
         % Generate trace once per seed/scenario; reuse across all algorithms
         traco = gerar_traco_5gnr(cenarios{ch}, Nframes, s);
         
         if s == 1
-            traco_plot{ch} = traco;
+            traco_plot_s1{ch} = traco;
+            traco_plot{ch}    = traco;
         end
         
         % Channel transition statistics for current seed
@@ -61,10 +112,10 @@ for s = 1:Nseeds
         zc_vec  = arrayfun(@(x) x.TBs(1).Zc,  traco);
         cb_vec  = arrayfun(@(x) sum([x.TBs.C]), traco);
         
-        stats_MCS_sw(ch, s) = sum(diff(mcs_vec) ~= 0);
-        stats_BG_sw(ch, s)  = sum(diff(bg_vec)  ~= 0);
-        stats_Zc_sw(ch, s)  = sum(diff(zc_vec)  ~= 0);
-        stats_CBs(ch, s)    = sum(cb_vec);
+        stats_MCS_sw_s(ch) = sum(diff(mcs_vec) ~= 0);
+        stats_BG_sw_s(ch)  = sum(diff(bg_vec)  ~= 0);
+        stats_Zc_sw_s(ch)  = sum(diff(zc_vec)  ~= 0);
+        stats_CBs_s(ch)    = sum(cb_vec);
         
         for a = 1:num_algs
             fprintf('  [%s | %s] Processing %d frames...\n', cenarios{ch}, algoritmos{a}, Nframes);
@@ -74,20 +125,25 @@ for s = 1:Nseeds
                 tQuadro = 0;
                 
                 for j = 1:numel(traco(f).TBs)
-                    tb = traco(f).TBs(j);
+                    tb    = traco(f).TBs(j);
                     chave = criar_chave_estrutura(tb);
                     
                     if ~cache_contem(cache, chave)
-                        stats_misses(a, ch, s) = stats_misses(a, ch, s) + 1;
-                        stats_hits(a, ch, s)   = stats_hits(a, ch, s) + (tb.C - 1);
+                        stats_misses_s(a, ch) = stats_misses_s(a, ch) + 1;
+                        stats_hits_s(a, ch)   = stats_hits_s(a, ch) + (tb.C - 1);
                         
-                        t0 = tic;
+                        t0    = tic;
                         dados = preparar_estrutura(algoritmos{a}, tb);
                         tPrep = toc(t0);
                         
+                        entry_bytes = medir_tamanho_bytes(dados);
+                        cache_entry_bytes_sum_s(a, ch) = cache_entry_bytes_sum_s(a, ch) + entry_bytes;
+                        cache_entry_bytes_cnt_s(a, ch) = cache_entry_bytes_cnt_s(a, ch) + 1;
+                        cache_entry_bytes_max_s(a, ch) = max(cache_entry_bytes_max_s(a, ch), entry_bytes);
+                        
                         cache = guardar(cache, chave, dados);
                     else
-                        stats_hits(a, ch, s) = stats_hits(a, ch, s) + tb.C;
+                        stats_hits_s(a, ch) = stats_hits_s(a, ch) + tb.C;
                         
                         tPrep = 0;
                         dados = consultar(cache, chave);
@@ -105,10 +161,37 @@ for s = 1:Nseeds
                     tQuadro = tQuadro + tPrep + tEnc;
                 end
                 
-                tempo(a, ch, s, f) = tQuadro;
+                tempo_s(a, ch, 1, f) = tQuadro;
             end
         end
     end
+    
+    % Copy seed results into global tensors
+    tempo(:, :, s, :)                 = tempo_s;
+    stats_misses(:, :, s)              = stats_misses_s;
+    stats_hits(:, :, s)                = stats_hits_s;
+    stats_CBs(:, s)                    = stats_CBs_s;
+    stats_MCS_sw(:, s)                 = stats_MCS_sw_s;
+    stats_BG_sw(:, s)                  = stats_BG_sw_s;
+    stats_Zc_sw(:, s)                  = stats_Zc_sw_s;
+    cache_entry_bytes_sum(:, :, s)     = cache_entry_bytes_sum_s;
+    cache_entry_bytes_cnt(:, :, s)     = cache_entry_bytes_cnt_s;
+    cache_entry_bytes_max(:, :, s)     = cache_entry_bytes_max_s;
+    
+    % Atomic checkpoint save
+    if s == 1
+        save(arq_tmp, 'tempo_s', 'stats_misses_s', 'stats_hits_s', ...
+             'stats_CBs_s', 'stats_MCS_sw_s', 'stats_BG_sw_s', 'stats_Zc_sw_s', ...
+             'cache_entry_bytes_sum_s', 'cache_entry_bytes_cnt_s', 'cache_entry_bytes_max_s', ...
+             'traco_plot_s1', '-v7.3');
+    else
+        save(arq_tmp, 'tempo_s', 'stats_misses_s', 'stats_hits_s', ...
+             'stats_CBs_s', 'stats_MCS_sw_s', 'stats_BG_sw_s', 'stats_Zc_sw_s', ...
+             'cache_entry_bytes_sum_s', 'cache_entry_bytes_cnt_s', 'cache_entry_bytes_max_s', ...
+             '-v7.3');
+    end
+    movefile(arq_tmp, arq_ckpt, 'f');
+    fprintf('  [Checkpoint saved] %s\n', arq_ckpt);
 end
 
 %% 3. POST-PROCESSING: CUMULATIVE MEAN & 95% CONFIDENCE INTERVALS
@@ -130,6 +213,15 @@ else
     ic_95 = zeros(num_algs, num_ch, Nframes);
 end
 
+% Cache footprint aggregation across seeds (in MB = 1024^2 bytes)
+BYTES_PER_MB = 1024^2;
+cache_total_mb_med = reshape(mean(cache_entry_bytes_sum, 3), [num_algs, num_ch]) / BYTES_PER_MB;
+cache_max_mb_med   = reshape(mean(cache_entry_bytes_max, 3), [num_algs, num_ch]) / BYTES_PER_MB;
+
+entry_mean_bytes = cache_entry_bytes_sum ./ max(1, cache_entry_bytes_cnt);
+entry_mean_bytes(cache_entry_bytes_cnt == 0) = 0;
+cache_entry_mb_med = reshape(mean(entry_mean_bytes, 3), [num_algs, num_ch]) / BYTES_PER_MB;
+
 %% 4. SUMMARY TABLE OUTPUT FOR THE MANUSCRIPT
 fprintf('\n=== AGGREGATED SUMMARY FOR PAPER TABLE (%d Seeds x %d Frames) ===\n', Nseeds, Nframes);
 for ch = 1:num_ch
@@ -149,8 +241,9 @@ for ch = 1:num_ch
     for a = 1:num_algs
         m_final  = media_agregada(a, ch, end);
         ic_final = ic_95(a, ch, end);
-        fprintf('  - %-12s -> Final Mean Latency: %8.3f +- %6.3f ms/frame\n', ...
-            alg_labels_latex{a}, m_final, ic_final);
+        fprintf('  - %-12s -> Latency: %8.3f +- %6.3f ms/frame | Cache Total: %7.3f MB (Avg/entry: %7.3f MB, Max: %7.3f MB)\n', ...
+            alg_labels_latex{a}, m_final, ic_final, ...
+            cache_total_mb_med(a, ch), cache_entry_mb_med(a, ch), cache_max_mb_med(a, ch));
     end
     fprintf('\n');
 end
@@ -243,17 +336,92 @@ for ch = 1:2
     set(leg, 'Color', 'w', 'EdgeColor', 'k', 'TextColor', 'k', 'Box', 'on', 'LineWidth', 0.8);
 end
 
-% Save raw benchmark data + editable MATLAB figure, Vector PDF, and 600 DPI PNG
+% Save raw benchmark data + cache stats + editable MATLAB figure, Vector PDF, and 600 DPI PNG
 save('Resultados_Benchmark_LDPC.mat', 'tempo', 'media_agregada', 'ic_95', 'traco_plot', ...
-     'stats_misses', 'stats_hits', 'stats_CBs', 'stats_MCS_sw', 'stats_BG_sw', 'stats_Zc_sw', 'Nframes', 'Nseeds');
+     'stats_misses', 'stats_hits', 'stats_CBs', 'stats_MCS_sw', 'stats_BG_sw', 'stats_Zc_sw', ...
+     'cache_entry_bytes_sum', 'cache_entry_bytes_cnt', 'cache_entry_bytes_max', ...
+     'cache_total_mb_med', 'cache_entry_mb_med', 'cache_max_mb_med', ...
+     'Nframes', 'Nseeds');
 savefig(fig6, 'Figure6_LDPC_Dynamic_MCS.fig');
+set(fig6, 'ToolBar', 'none');
 exportgraphics(fig6, 'Figure6_LDPC_Dynamic_MCS.pdf', 'ContentType', 'vector', 'BackgroundColor', 'white');
 exportgraphics(fig6, 'Figure6_LDPC_Dynamic_MCS.png', 'Resolution', 600, 'BackgroundColor', 'white');
 fprintf('Data saved to "Resultados_Benchmark_LDPC.mat" and figures exported (.pdf and .png).\n');
 
+%% 5B. IEEE PUBLICATION-GRADE CACHE FOOTPRINT FIGURE (IN MB)
+BYTES_PER_MB = 1024^2;
+
+cache_total_mb_seeds = squeeze(cache_entry_bytes_sum) / BYTES_PER_MB;
+if Nseeds == 1
+    cache_total_mb_seeds = reshape(cache_total_mb_seeds, [num_algs, num_ch, 1]);
+end
+
+cache_mean_mb = reshape(mean(cache_total_mb_seeds, 3), [num_algs, num_ch]);
+
+fig7 = figure('Name', 'Figure 7 - Cache Memory Footprint Comparison', ...
+              'Units', 'pixels', 'Position', [140, 100, 920, 400], ...
+              'Color', 'w', 'InvertHardcopy', 'off');
+
+tlo_c = tiledlayout(1, 2, 'TileSpacing', 'compact', 'Padding', 'compact');
+
+titulos_cache = { ...
+    '\textbf{(a) Pedestrian: Cumulative Cache Footprint}', ...
+    '\textbf{(b) Vehicular: Cumulative Cache Footprint}' ...
+};
+
+ymin_c = 10^floor(log10(max(1e-4, min(cache_mean_mb(:)) * 0.5)));
+ymax_c = 10^ceil(log10(max(cache_mean_mb(:)) * 1.6));
+
+for ch = 1:num_ch
+    ax_c = nexttile(tlo_c, ch);
+    hold(ax_c, 'on');
+    
+    for a = 1:num_algs
+        bar(ax_c, a, cache_mean_mb(a, ch), 0.55, ...
+            'FaceColor', cores(a, :), 'EdgeColor', 'k', 'LineWidth', 0.9);
+    end
+    
+    set(ax_c, 'YScale', 'log');
+    formatar_eixo_academico(ax_c);
+    ylim(ax_c, [ymin_c, ymax_c]);
+    xlim(ax_c, [0.4, num_algs + 0.6]);
+    xticks(ax_c, 1:num_algs);
+    xticklabels(ax_c, alg_labels_latex);
+    
+    title(ax_c, titulos_cache{ch}, 'Interpreter', 'latex', 'FontSize', 11.5, 'Color', 'k');
+    ylabel(ax_c, 'Cached Data Size (MB)', 'Interpreter', 'latex', 'FontSize', 11, 'Color', 'k');
+end
+
+savefig(fig7, 'Figure7_LDPC_Cache_Footprint.fig');
+set(fig7, 'ToolBar', 'none');
+exportgraphics(fig7, 'Figure7_LDPC_Cache_Footprint.pdf', 'ContentType', 'vector', 'BackgroundColor', 'white');
+exportgraphics(fig7, 'Figure7_LDPC_Cache_Footprint.png', 'Resolution', 600, 'BackgroundColor', 'white');
+fprintf('Cache figure exported to "Figure7_LDPC_Cache_Footprint.pdf" and ".png".\n');
+
 %% ========================================================================
 %  MODULAR HELPER FUNCTIONS
 %  ========================================================================
+
+function nbytes = medir_tamanho_bytes(val)
+    % Recursively sums byte footprint of structs, cells, and numeric/logical arrays
+    if isstruct(val)
+        nbytes = 0;
+        campos = fieldnames(val);
+        for k = 1:numel(val)
+            for i = 1:numel(campos)
+                nbytes = nbytes + medir_tamanho_bytes(val(k).(campos{i}));
+            end
+        end
+    elseif iscell(val)
+        nbytes = 0;
+        for i = 1:numel(val)
+            nbytes = nbytes + medir_tamanho_bytes(val{i});
+        end
+    else
+        info = whos('val');
+        nbytes = info.bytes;
+    end
+end
 
 function formatar_eixo_academico(ax)
     % Matches exact IEEE / manuscript style with crisp black borders and ticks
