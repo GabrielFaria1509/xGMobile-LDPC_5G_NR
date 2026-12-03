@@ -14,9 +14,6 @@ set(ax, 'YColor', 'k');
 set(ax, 'GridColor', [0.3 0.3 0.3]);
 set(ax, 'MinorGridColor', [0.5 0.5 0.5]);
 
-% Título preto
-set(ax.Title, 'Color', 'k');
-
 % Legenda
 lgd = legend;
 set(lgd, ...
@@ -58,7 +55,7 @@ end
 xlim(ax, [0 xMax]);
 
 % Proporção quadrada
-axis(ax, 'square');
+axis(ax, 'normal');
 drawnow;
 
 % Calcular limite superior de Y considerando escala log

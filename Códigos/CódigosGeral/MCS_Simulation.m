@@ -17,8 +17,8 @@ if ~exist(pasta_ckpt, 'dir')
 end
 
 %% 1. SIMULATION PARAMETERS
-Nframes = 1;   
-Nseeds  = 2;    
+Nframes = 500;   
+Nseeds  = 10;    
 
 cenarios   = {'Pedestre', 'Veicular'};
 algoritmos = {'Convencional', 'Richardson', 'Proposto'};
