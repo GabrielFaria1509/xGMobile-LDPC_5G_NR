@@ -17,17 +17,17 @@ if ~exist(pasta_ckpt, 'dir')
 end
 
 %% 1. SIMULATION PARAMETERS
-Nframes = 2;   
-Nseeds  = 2tu;    
+Nframes = 500;   
+Nseeds  = 10;    
 
 cenarios   = {'Pedestre', 'Veicular'};
-algoritmos = {'Convencional', 'Richardson', 'Proposto'};
+algoritmos = {'Conventional', 'Richardson', 'Proposed'};
 
 % Clean legend labels matching the manuscript style
 alg_labels_latex = { ...
     'Conventional', ...
-    'Richardson--Urbanke', ...
-    'Proposal' ...
+    'Richardson[7]', ...
+    'Proposed' ...
 };
 
 num_algs = numel(algoritmos);
