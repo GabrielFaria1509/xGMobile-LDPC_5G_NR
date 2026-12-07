@@ -17,8 +17,8 @@ if ~exist(pasta_ckpt, 'dir')
 end
 
 %% 1. SIMULATION PARAMETERS
-Nframes = 500;   
-Nseeds  = 10;    
+Nframes = 2;   
+Nseeds  = 2tu;    
 
 cenarios   = {'Pedestre', 'Veicular'};
 algoritmos = {'Convencional', 'Richardson', 'Proposto'};
@@ -35,6 +35,9 @@ num_ch   = numel(cenarios);
 
 % 4D Timing Tensor (seconds): tempo(a, ch, s, f)
 tempo = zeros(num_algs, num_ch, Nseeds, Nframes);
+
+% 4D Cumulative Cache Footprint Tensor (bytes): cache_acum_bytes(a, ch, s, f)
+cache_acum_bytes = zeros(num_algs, num_ch, Nseeds, Nframes);
 
 % Cache footprint tracking (bytes)
 % cache_entry_bytes_sum(a, ch, s): sum of byte sizes of unique cached entries in that seed
@@ -77,6 +80,12 @@ for s = 1:Nseeds
         cache_entry_bytes_cnt(:, :, s)     = dados_s.cache_entry_bytes_cnt_s;
         cache_entry_bytes_max(:, :, s)     = dados_s.cache_entry_bytes_max_s;
         
+        if isfield(dados_s, 'cache_acum_bytes_s')
+            cache_acum_bytes(:, :, s, :) = dados_s.cache_acum_bytes_s;
+        else
+            cache_acum_bytes(:, :, s, :) = repmat(dados_s.cache_entry_bytes_sum_s, [1, 1, 1, Nframes]);
+        end
+        
         if s == 1 && isfield(dados_s, 'traco_plot_s1')
             traco_plot = dados_s.traco_plot_s1;
         end
@@ -86,6 +95,7 @@ for s = 1:Nseeds
     fprintf('\n--- Seed s = %d/%d ---\n', s, Nseeds);
     
     tempo_s                 = zeros(num_algs, num_ch, 1, Nframes);
+    cache_acum_bytes_s      = zeros(num_algs, num_ch, 1, Nframes);
     stats_misses_s          = zeros(num_algs, num_ch);
     stats_hits_s            = zeros(num_algs, num_ch);
     stats_CBs_s             = zeros(num_ch, 1);
@@ -161,13 +171,15 @@ for s = 1:Nseeds
                     tQuadro = tQuadro + tPrep + tEnc;
                 end
                 
-                tempo_s(a, ch, 1, f) = tQuadro;
+                tempo_s(a, ch, 1, f)            = tQuadro;
+                cache_acum_bytes_s(a, ch, 1, f) = cache_entry_bytes_sum_s(a, ch);
             end
         end
     end
     
     % Copy seed results into global tensors
     tempo(:, :, s, :)                 = tempo_s;
+    cache_acum_bytes(:, :, s, :)      = cache_acum_bytes_s;
     stats_misses(:, :, s)              = stats_misses_s;
     stats_hits(:, :, s)                = stats_hits_s;
     stats_CBs(:, s)                    = stats_CBs_s;
@@ -180,12 +192,12 @@ for s = 1:Nseeds
     
     % Atomic checkpoint save
     if s == 1
-        save(arq_tmp, 'tempo_s', 'stats_misses_s', 'stats_hits_s', ...
+        save(arq_tmp, 'tempo_s', 'cache_acum_bytes_s', 'stats_misses_s', 'stats_hits_s', ...
              'stats_CBs_s', 'stats_MCS_sw_s', 'stats_BG_sw_s', 'stats_Zc_sw_s', ...
              'cache_entry_bytes_sum_s', 'cache_entry_bytes_cnt_s', 'cache_entry_bytes_max_s', ...
              'traco_plot_s1', '-v7.3');
     else
-        save(arq_tmp, 'tempo_s', 'stats_misses_s', 'stats_hits_s', ...
+        save(arq_tmp, 'tempo_s', 'cache_acum_bytes_s', 'stats_misses_s', 'stats_hits_s', ...
              'stats_CBs_s', 'stats_MCS_sw_s', 'stats_BG_sw_s', 'stats_Zc_sw_s', ...
              'cache_entry_bytes_sum_s', 'cache_entry_bytes_cnt_s', 'cache_entry_bytes_max_s', ...
              '-v7.3');
@@ -194,8 +206,8 @@ for s = 1:Nseeds
     fprintf('  [Checkpoint saved] %s\n', arq_ckpt);
 end
 
-%% 3. POST-PROCESSING: CUMULATIVE MEAN & 95% CONFIDENCE INTERVALS
-% Convert seconds to milliseconds (ms)
+%% 3. POST-PROCESSING: CUMULATIVE MEAN, CUMULATIVE TIME & 95% CONFIDENCE INTERVALS
+% Convert seconds to milliseconds (ms) for Figure 6
 tempo_ms = 1000 * tempo;
 
 % Cumulative average per realization along dimension 4: cumsum(..., 4) ./ (1:Nframes)
@@ -213,8 +225,16 @@ else
     ic_95 = zeros(num_algs, num_ch, Nframes);
 end
 
+% Cumulative elapsed execution time (in seconds) across frames per algorithm
+tempo_acum_s_seeds = cumsum(tempo, 4); % Dimensions: (a, ch, s, f) in seconds
+tempo_acum_s_med   = reshape(mean(tempo_acum_s_seeds, 3), [num_algs, num_ch, Nframes]);
+
 % Cache footprint aggregation across seeds (in MB = 1024^2 bytes)
 BYTES_PER_MB = 1024^2;
+
+cache_acum_mb_quadros = cache_acum_bytes / BYTES_PER_MB; % (a, ch, s, f)
+cache_acum_mb_med     = reshape(mean(cache_acum_mb_quadros, 3), [num_algs, num_ch, Nframes]);
+
 cache_total_mb_med = reshape(mean(cache_entry_bytes_sum, 3), [num_algs, num_ch]) / BYTES_PER_MB;
 cache_max_mb_med   = reshape(mean(cache_entry_bytes_max, 3), [num_algs, num_ch]) / BYTES_PER_MB;
 
@@ -241,8 +261,8 @@ for ch = 1:num_ch
     for a = 1:num_algs
         m_final  = media_agregada(a, ch, end);
         ic_final = ic_95(a, ch, end);
-        fprintf('  - %-12s -> Latency: %8.3f +- %6.3f ms/frame | Cache Total: %7.3f MB (Avg/entry: %7.3f MB, Max: %7.3f MB)\n', ...
-            alg_labels_latex{a}, m_final, ic_final, ...
+        fprintf('  - %-12s -> Latency: %8.3f +- %6.3f ms/frame | Total Time: %7.3f s | Cache Total: %7.3f MB (Avg/entry: %7.3f MB, Max: %7.3f MB)\n', ...
+            alg_labels_latex{a}, m_final, ic_final, tempo_acum_s_med(a, ch, end), ...
             cache_total_mb_med(a, ch), cache_entry_mb_med(a, ch), cache_max_mb_med(a, ch));
     end
     fprintf('\n');
@@ -261,15 +281,15 @@ xmax_zoom    = max(2, max(quadros_zoom));
 xmax_full    = max(2, Nframes);
 
 % Exact colors and markers matching the existing manuscript figure:
-%   1. Blue with circles ('o')     - Conventional
-%   2. Orange with squares ('s')   - Richardson-Urbanke
+%   1. Blue with circles ('o')          - Conventional
+%   2. Orange with squares ('s')        - Richardson-Urbanke
 %   3. Olive Green with triangles ('^') - Proposal
 cores = [0.0000, 0.4470, 0.7410;   % MATLAB/IEEE Blue
          0.8500, 0.3250, 0.0980;   % MATLAB/IEEE Orange
          0.4660, 0.6740, 0.1880];  % MATLAB/IEEE Green (matches paper)
 marcadores = {'o', 's', '^'};
 
-% Automatically space markers so the curve looks clean for any Nframes (10 or 1000)
+% Automatically space markers so the curve looks clean for any Nframes
 passo_marcador = max(1, round(Nframes / 20));
 idx_marcadores = unique([1 : passo_marcador : Nframes, Nframes]);
 
@@ -295,7 +315,7 @@ title(ax2, '\textbf{(b) Vehicular Scenario: $I_{\mathrm{MCS}}$ Trajectory}', ...
 xlabel(ax2, 'NR Frame Index ($n$)', 'Interpreter', 'latex', 'FontSize', 11, 'Color', 'k');
 ylabel(ax2, 'MCS Index ($I_{\mathrm{MCS}}$)', 'Interpreter', 'latex', 'FontSize', 11, 'Color', 'k');
 
-% Y-axis limits for cumulative latency panels (based strictly on clean curves)
+% Y-axis limits for cumulative latency panels
 ymin_val = 10^floor(log10(max(1e-3, min(media_agregada(:)) * 0.7)));
 ymax_val = 10^ceil(log10(max(media_agregada(:)) * 1.4));
 
@@ -337,29 +357,21 @@ for ch = 1:2
 end
 
 % Save raw benchmark data + cache stats + editable MATLAB figure, Vector PDF, and 600 DPI PNG
-save('Resultados_Benchmark_LDPC.mat', 'tempo', 'media_agregada', 'ic_95', 'traco_plot', ...
+save('Resultados_Benchmark_LDPC.mat', 'tempo', 'tempo_acum_s_med', 'media_agregada', 'ic_95', 'traco_plot', ...
      'stats_misses', 'stats_hits', 'stats_CBs', 'stats_MCS_sw', 'stats_BG_sw', 'stats_Zc_sw', ...
      'cache_entry_bytes_sum', 'cache_entry_bytes_cnt', 'cache_entry_bytes_max', ...
+     'cache_acum_bytes', 'cache_acum_mb_med', ...
      'cache_total_mb_med', 'cache_entry_mb_med', 'cache_max_mb_med', ...
      'Nframes', 'Nseeds');
 savefig(fig6, 'Figure6_LDPC_Dynamic_MCS.fig');
 set(fig6, 'ToolBar', 'none');
 exportgraphics(fig6, 'Figure6_LDPC_Dynamic_MCS.pdf', 'ContentType', 'vector', 'BackgroundColor', 'white');
 exportgraphics(fig6, 'Figure6_LDPC_Dynamic_MCS.png', 'Resolution', 600, 'BackgroundColor', 'white');
-fprintf('Data saved to "Resultados_Benchmark_LDPC.mat" and figures exported (.pdf and .png).\n');
+fprintf('Data saved to "Resultados_Benchmark_LDPC.mat" and Figure 6 exported (.pdf and .png).\n');
 
-%% 5B. IEEE PUBLICATION-GRADE CACHE FOOTPRINT FIGURE (IN MB)
-BYTES_PER_MB = 1024^2;
-
-cache_total_mb_seeds = squeeze(cache_entry_bytes_sum) / BYTES_PER_MB;
-if Nseeds == 1
-    cache_total_mb_seeds = reshape(cache_total_mb_seeds, [num_algs, num_ch, 1]);
-end
-
-cache_mean_mb = reshape(mean(cache_total_mb_seeds, 3), [num_algs, num_ch]);
-
-fig7 = figure('Name', 'Figure 7 - Cache Memory Footprint Comparison', ...
-              'Units', 'pixels', 'Position', [140, 100, 920, 400], ...
+%% 5B. IEEE PUBLICATION-GRADE CUMULATIVE CACHE OVER TIME IN SECONDS (IN MB)
+fig7 = figure('Name', 'Figure 7 - Cumulative Cache Footprint over Time', ...
+              'Units', 'pixels', 'Position', [140, 100, 960, 420], ...
               'Color', 'w', 'InvertHardcopy', 'off');
 
 tlo_c = tiledlayout(1, 2, 'TileSpacing', 'compact', 'Padding', 'compact');
@@ -369,34 +381,62 @@ titulos_cache = { ...
     '\textbf{(b) Vehicular: Cumulative Cache Footprint}' ...
 };
 
-ymin_c = 10^floor(log10(max(1e-4, min(cache_mean_mb(:)) * 0.5)));
-ymax_c = 10^ceil(log10(max(cache_mean_mb(:)) * 1.6));
+vals_pos_c = cache_acum_mb_med(cache_acum_mb_med > 0);
+if isempty(vals_pos_c)
+    ymin_c = 1e-2;
+    ymax_c = 10;
+else
+    ymin_c = 10^floor(log10(min(vals_pos_c) * 0.7));
+    ymax_c = 10^ceil(log10(max(vals_pos_c) * 1.4));
+end
+
+vals_pos_t = tempo_acum_s_med(tempo_acum_s_med > 0);
+if isempty(vals_pos_t)
+    xmin_t = 1e-3;
+    xmax_t = 10;
+else
+    xmin_t = 10^floor(log10(min(vals_pos_t) * 0.8));
+    xmax_t = 10^ceil(log10(max(vals_pos_t) * 1.2));
+end
 
 for ch = 1:num_ch
     ax_c = nexttile(tlo_c, ch);
     hold(ax_c, 'on');
+    h_c = zeros(1, num_algs);
     
     for a = 1:num_algs
-        bar(ax_c, a, cache_mean_mb(a, ch), 0.55, ...
-            'FaceColor', cores(a, :), 'EdgeColor', 'k', 'LineWidth', 0.9);
+        eixo_t       = reshape(tempo_acum_s_med(a, ch, :), 1, Nframes);
+        curva_c      = reshape(cache_acum_mb_med(a, ch, :), 1, Nframes);
+        curva_c_plot = max(curva_c, ymin_c * 0.8);
+        
+        h_c(a) = plot(ax_c, eixo_t, curva_c_plot, ...
+                      'LineStyle', '-', ...
+                      'LineWidth', 1.6, ...
+                      'Color', cores(a, :), ...
+                      'Marker', marcadores{a}, ...
+                      'MarkerSize', 5.5, ...
+                      'MarkerIndices', idx_marcadores);
     end
     
-    set(ax_c, 'YScale', 'log');
+    set(ax_c, 'XScale', 'log', 'YScale', 'log');
     formatar_eixo_academico(ax_c);
+    xlim(ax_c, [xmin_t, xmax_t]);
     ylim(ax_c, [ymin_c, ymax_c]);
-    xlim(ax_c, [0.4, num_algs + 0.6]);
-    xticks(ax_c, 1:num_algs);
-    xticklabels(ax_c, alg_labels_latex);
     
     title(ax_c, titulos_cache{ch}, 'Interpreter', 'latex', 'FontSize', 11.5, 'Color', 'k');
-    ylabel(ax_c, 'Cached Data Size (MB)', 'Interpreter', 'latex', 'FontSize', 11, 'Color', 'k');
+    xlabel(ax_c, 'Cumulative Execution Time (s)', 'Interpreter', 'latex', 'FontSize', 11, 'Color', 'k');
+    ylabel(ax_c, 'Cumulative Cache Size (MB)', 'Interpreter', 'latex', 'FontSize', 11, 'Color', 'k');
+    
+    leg_c = legend(ax_c, h_c, alg_labels_latex, 'Location', 'southeast', ...
+                   'Interpreter', 'latex', 'FontSize', 9.5);
+    set(leg_c, 'Color', 'w', 'EdgeColor', 'k', 'TextColor', 'k', 'Box', 'on', 'LineWidth', 0.8);
 end
 
 savefig(fig7, 'Figure7_LDPC_Cache_Footprint.fig');
 set(fig7, 'ToolBar', 'none');
 exportgraphics(fig7, 'Figure7_LDPC_Cache_Footprint.pdf', 'ContentType', 'vector', 'BackgroundColor', 'white');
 exportgraphics(fig7, 'Figure7_LDPC_Cache_Footprint.png', 'Resolution', 600, 'BackgroundColor', 'white');
-fprintf('Cache figure exported to "Figure7_LDPC_Cache_Footprint.pdf" and ".png".\n');
+fprintf('Cache over time figure exported to "Figure7_LDPC_Cache_Footprint.pdf" and ".png".\n');
 
 %% ========================================================================
 %  MODULAR HELPER FUNCTIONS
