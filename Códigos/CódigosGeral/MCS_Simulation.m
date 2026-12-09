@@ -17,8 +17,8 @@ if ~exist(pasta_ckpt, 'dir')
 end
 
 %% 1. SIMULATION PARAMETERS
-Nframes = 500;   
-Nseeds  = 10;    
+Nframes = 2;   
+Nseeds  = 2;    
 
 cenarios   = {'Pedestre', 'Veicular'};
 algoritmos = {'Conventional', 'Richardson', 'Proposed'};
@@ -573,13 +573,13 @@ function dados = preparar_estrutura(algoritmo, tb)
     H_mat          = H_matrix_generator(BG_mat, tb.Zc);
     
     switch algoritmo
-        case 'Convencional'
+        case 'Conventional'
             dados = G_matrix_generator_2(H_mat, tb.Zc);
             
         case 'Richardson'
             dados = ldpc_encode_nr_preprocess(H_mat, tb.Zc);
             
-        case 'Proposto'
+        case 'Proposed'
             dados = H_matrix_codeword_preprocess(H_mat, tb.Zc, tb.BGn, i_ls);
             
         otherwise
@@ -592,7 +592,7 @@ function cw = codificar_blocos_do_TB(algoritmo, tb, dados)
     cbs_f = tb.cbs;
     
     switch algoritmo
-        case 'Convencional'
+        case 'Conventional'
             cw = codeBlockEncoding(cbs_f, C, dados);
             
         case 'Richardson'
@@ -603,7 +603,7 @@ function cw = codificar_blocos_do_TB(algoritmo, tb, dados)
                 cw{i} = ldpc_encode_nr_process(code_block_GF2, dados);
             end
             
-        case 'Proposto'
+        case 'Proposed'
             cw = cell(1, C);
             for i = 1:C
                 code_block_GF2 = cbs_f{i};
